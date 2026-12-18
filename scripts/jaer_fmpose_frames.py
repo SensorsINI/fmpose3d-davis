@@ -17,7 +17,8 @@ jAER has to be this tree (ant run / scripts/run-jaer.sh), so sharedmemory aps
 is in the process. The window runs for 60 seconds, and it stops early when free
 GPU memory is under 512 MB or when this process's allocation grows after the
 first frame. A temp file records the last Hugging Face check so a cached lifter
-is reused for a week. Ctrl-C closes the plot. jAER exits only when this script started it.
+is reused for a week. Each frame prints the GPU time of 2D detection and the
+3D lift, and the mean is printed at the end. Ctrl-C closes the plot. jAER exits only when this script started it.
 Run one copy. This card also draws the jAER window.
 """
 
@@ -216,6 +217,57 @@ class _Skeleton3D:
         self.ax.set_zlim(root[2] - 0.7, root[2] + 0.7)
 
 
+# GPU milliseconds per inference stage. Same idea as dextra-roshambo CudaTimer.
+_cuda_ms: dict[str, list[float]] = {}
+
+
+class _CudaTimer:
+    """Elapsed GPU time for one stage, in milliseconds."""
+
+    def __init__(self, name: str) -> None:
+        import torch
+
+        self.name = name
+        self.ms = 0.0
+        self._on = torch.cuda.is_available()
+        if self._on:
+            self._start = torch.cuda.Event(enable_timing=True)
+            self._end = torch.cuda.Event(enable_timing=True)
+
+    def __enter__(self) -> "_CudaTimer":
+        if self._on:
+            self._start.record()
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        if not self._on:
+            return
+        import torch
+
+        self._end.record()
+        torch.cuda.synchronize()
+        self.ms = float(self._start.elapsed_time(self._end))
+        _cuda_ms.setdefault(self.name, []).append(self.ms)
+
+
+def _print_frame_time(index: int, times: dict[str, float]) -> None:
+    total = sum(times.values())
+    parts = ", ".join(f"{name} {ms:.1f}" for name, ms in times.items())
+    print(f"frame {index} inference {total:.1f} ms ({parts})", flush=True)
+
+
+def _print_timing() -> None:
+    if not _cuda_ms:
+        return
+    print("== Timing statistics ==", flush=True)
+    for name, values in _cuda_ms.items():
+        mean = float(np.mean(values))
+        if mean < 1000.0:
+            print(f"{name}: {mean:.2f} ms ({len(values)} samples)", flush=True)
+        else:
+            print(f"{name}: {mean / 1000.0:.2f} s ({len(values)} samples)", flush=True)
+
+
 def _joints_3d(pose_3d: np.ndarray) -> np.ndarray | None:
     """First frame, or None when the lift did not return 17 finite joints."""
     joints = np.asarray(pose_3d)
@@ -229,17 +281,22 @@ def _joints_3d(pose_3d: np.ndarray) -> np.ndarray | None:
 
 def _show_frame(
     api: FMPose3DInference, jaer: pyjaer.JaerRemote
-) -> tuple[np.ndarray, np.ndarray | None]:
-    """RGB camera image, and the root-relative joints when a person is found."""
-    bgr = _gray_to_bgr(jaer.aps_frame().image)
-    pose_2d = api.prepare_2d(bgr)
+) -> tuple[np.ndarray, np.ndarray | None, dict[str, float]]:
+    """RGB camera image, joints when a person is found, and GPU milliseconds per stage."""
+    bgr = _gray_to_bgr(jaer.aps_frame(timeout=0.05).image)
+    times: dict[str, float] = {}
+    with _CudaTimer("prepare_2d") as timed:
+        pose_2d = api.prepare_2d(bgr)
+    times["prepare_2d"] = timed.ms
     status, _message = pose_2d.get_status_info()
     joints = None
     if status not in {ResultStatus.EMPTY, ResultStatus.INVALID}:
-        pose_3d = api.pose_3d(pose_2d)
+        with _CudaTimer("pose_3d") as timed:
+            pose_3d = api.pose_3d(pose_2d)
+        times["pose_3d"] = timed.ms
         joints = _joints_3d(pose_3d.poses_3d_world)
         bgr = _draw(bgr, pose_2d.keypoints, pose_2d.scores)
-    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), joints
+    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), joints, times
 
 
 def main() -> None:
@@ -289,7 +346,11 @@ def main() -> None:
                         flush=True,
                     )
                     break
-            frame, joints = _show_frame(api, jaer)
+            try:
+                frame, joints, times = _show_frame(api, jaer)
+            except TimeoutError:
+                plt.pause(0.05)
+                continue
             plt.figure("DAVIS")
             if image is None:
                 image = plt.imshow(frame)
@@ -300,6 +361,7 @@ def main() -> None:
             skeleton.update(joints)
             plt.pause(0.001)
             frames += 1
+            _print_frame_time(frames, times)
             stats = _gpu_mb()
             if stats is not None:
                 free_mb, alloc_mb, _reserved_mb = stats
@@ -312,6 +374,7 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        _print_timing()
         _print_gpu_end(baseline_alloc, frames)
         plt.close("all")
         _release_gpu()
