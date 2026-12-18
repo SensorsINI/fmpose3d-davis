@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Show DAVIS APS frames from jAER with an FMPose3D skeleton on each one.
 
+A second window draws the same pose in 3D. It uses ``poses_3d_world``, the
+17 root-relative joints after the demo's camera-to-world rotation, so Z is up.
+
 The frame stays at the camera size. YOLO letterboxes it to 416x416. HRNet
 warps the detected person to 288x384. The grayscale plane is copied to three
 channels because both networks expect color.
@@ -13,7 +16,8 @@ From fmpose3d-davis, with ~/.venvs/fmpose3d-davis active:
 jAER has to be this tree (ant run / scripts/run-jaer.sh), so sharedmemory aps
 is in the process. The window runs for 60 seconds, and it stops early when free
 GPU memory is under 512 MB or when this process's allocation grows after the
-first frame. Ctrl-C closes the plot. jAER exits only when this script started it.
+first frame. A temp file records the last Hugging Face check so a cached lifter
+is reused for a week. Ctrl-C closes the plot. jAER exits only when this script started it.
 Run one copy. This card also draws the jAER window.
 """
 
@@ -21,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -28,14 +33,62 @@ import cv2
 import matplotlib.pyplot as plt
 import numpy as np
 import pyjaer
+from fmpose3d.common.config import FMPose3DConfig
 from fmpose3d.inference_api.fmpose3d import FMPose3DInference, ResultStatus
+from fmpose3d.utils.weights import HF_REPO_ID
+
+# One Hub check per week when the lifter weights are already cached.
+_HF_CHECK_INTERVAL_S = 7 * 24 * 60 * 60
+_HF_STAMP = Path(tempfile.gettempdir()) / "fmpose3d-davis-hf-check"
 
 # H36M limb pairs, same order as the FMPose3D demo.
+# True marks the left side, drawn blue. The right side is red.
 _LIMBS = (
-    (0, 1), (1, 2), (2, 3), (0, 4), (4, 5), (5, 6),
-    (0, 7), (7, 8), (8, 9), (9, 10), (8, 11), (11, 12),
-    (12, 13), (8, 14), (14, 15), (15, 16),
+    ((0, 1), False), ((1, 2), False), ((2, 3), False),
+    ((0, 4), True), ((4, 5), True), ((5, 6), True),
+    ((0, 7), True), ((7, 8), True), ((8, 9), True), ((9, 10), True),
+    ((8, 11), True), ((11, 12), True), ((12, 13), True),
+    ((8, 14), False), ((14, 15), False), ((15, 16), False),
 )
+
+
+def _hf_stamp_fresh() -> bool:
+    try:
+        age_s = time.time() - _HF_STAMP.stat().st_mtime
+    except OSError:
+        return False
+    return age_s < _HF_CHECK_INTERVAL_S
+
+
+def _write_hf_stamp() -> None:
+    when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    try:
+        _HF_STAMP.write_text(when + "\n")
+    except OSError:
+        return
+
+
+def _cached_lifter(filename: str) -> str | None:
+    """Local path of a cached Hub file. This does not contact the Hub."""
+    from huggingface_hub import try_to_load_from_cache
+
+    found = try_to_load_from_cache(HF_REPO_ID, filename)
+    if isinstance(found, str) and Path(found).is_file():
+        return found
+    return None
+
+
+def _load_lifter() -> FMPose3DInference:
+    """Open the lifter. Ask the Hub at most once a week when the file is cached."""
+    cfg = FMPose3DConfig()
+    filename = f"{cfg.model_type.value}.pth"
+    if _hf_stamp_fresh():
+        cached = _cached_lifter(filename)
+        if cached is not None:
+            return FMPose3DInference(model_cfg=cfg, model_weights_path=cached)
+    api = FMPose3DInference(model_cfg=cfg)
+    _write_hf_stamp()
+    return api
 
 
 def _connect() -> pyjaer.JaerRemote:
@@ -70,7 +123,7 @@ def _draw(bgr: np.ndarray, keypoints: np.ndarray, scores: np.ndarray) -> np.ndar
     canvas = bgr.copy()
     pts = keypoints[0, 0]
     conf = scores[0, 0]
-    for a, b in _LIMBS:
+    for (a, b), _left in _LIMBS:
         if conf[a] < 0.05 or conf[b] < 0.05:
             continue
         p1 = tuple(np.round(pts[a]).astype(int))
@@ -129,15 +182,64 @@ def _release_gpu() -> None:
         torch.cuda.empty_cache()
 
 
-def _show_frame(api: FMPose3DInference, jaer: pyjaer.JaerRemote) -> np.ndarray:
-    """RGB image for imshow: the APS frame, with a skeleton when a person is found."""
+class _Skeleton3D:
+    """One matplotlib window. Joints are world-frame, with Z up."""
+
+    def __init__(self) -> None:
+        self.fig = plt.figure("pose 3D")
+        self.ax = self.fig.add_subplot(111, projection="3d")
+        self.ax.view_init(elev=15, azim=70)
+        self.lines = []
+        for _pair, left in _LIMBS:
+            color = (0.0, 0.0, 1.0) if left else (1.0, 0.0, 0.0)
+            line, = self.ax.plot([0, 0], [0, 0], [0, 0], lw=2, color=color)
+            self.lines.append(line)
+        self.ax.set_xlabel("x")
+        self.ax.set_ylabel("y")
+        self.ax.set_zlabel("z")
+        self._set_box(np.zeros(3))
+
+    def update(self, joints: np.ndarray | None) -> None:
+        if joints is None:
+            for line in self.lines:
+                line.set_data_3d([], [], [])
+            return
+        for line, ((a, b), _left) in zip(self.lines, _LIMBS):
+            seg = joints[[a, b]]
+            line.set_data_3d(seg[:, 0], seg[:, 1], seg[:, 2])
+        self._set_box(joints[0])
+
+    def _set_box(self, root: np.ndarray) -> None:
+        radius = 0.72
+        self.ax.set_xlim(root[0] - radius, root[0] + radius)
+        self.ax.set_ylim(root[1] - radius, root[1] + radius)
+        self.ax.set_zlim(root[2] - 0.7, root[2] + 0.7)
+
+
+def _joints_3d(pose_3d: np.ndarray) -> np.ndarray | None:
+    """First frame, or None when the lift did not return 17 finite joints."""
+    joints = np.asarray(pose_3d)
+    if joints.ndim != 3 or joints.shape[1:] != (17, 3):
+        return None
+    one = np.asarray(joints[0], dtype=np.float64)
+    if not np.isfinite(one).all():
+        return None
+    return one
+
+
+def _show_frame(
+    api: FMPose3DInference, jaer: pyjaer.JaerRemote
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """RGB camera image, and the root-relative joints when a person is found."""
     bgr = _gray_to_bgr(jaer.aps_frame().image)
     pose_2d = api.prepare_2d(bgr)
     status, _message = pose_2d.get_status_info()
+    joints = None
     if status not in {ResultStatus.EMPTY, ResultStatus.INVALID}:
-        api.pose_3d(pose_2d)
+        pose_3d = api.pose_3d(pose_2d)
+        joints = _joints_3d(pose_3d.poses_3d_world)
         bgr = _draw(bgr, pose_2d.keypoints, pose_2d.scores)
-    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), joints
 
 
 def main() -> None:
@@ -162,9 +264,11 @@ def main() -> None:
             jaer.viewer.open_file(path)
             jaer.viewer.play()
         chip = _wait_for_davis()
-        api = FMPose3DInference()
+        api = _load_lifter()
         plt.ion()
+        plt.figure("DAVIS")
         image = None
+        skeleton = _Skeleton3D()
         started = time.monotonic()
         while True:
             if args.seconds > 0 and time.monotonic() - started >= args.seconds:
@@ -185,13 +289,15 @@ def main() -> None:
                         flush=True,
                     )
                     break
-            frame = _show_frame(api, jaer)
+            frame, joints = _show_frame(api, jaer)
+            plt.figure("DAVIS")
             if image is None:
                 image = plt.imshow(frame)
                 plt.axis("off")
                 plt.title(chip)
             else:
                 image.set_data(frame)
+            skeleton.update(joints)
             plt.pause(0.001)
             frames += 1
             stats = _gpu_mb()

@@ -15,4 +15,4 @@ source ~/.venvs/fmpose3d-davis/bin/activate
 python scripts/jaer_fmpose_frames.py "/path/to/recording.aedat4"
 ```
 
-The script sends each APS frame at the camera size and draws the skeleton in a matplotlib window. It stops after 60 seconds, or sooner when free GPU memory is under 512 MB. Ctrl-C stops it too. Run one copy.
+The script sends each APS frame at the camera size and draws the skeleton in a matplotlib window, plus the same 17 joints in a second 3D window. It stops after 60 seconds, or sooner when free GPU memory is under 512 MB. Ctrl-C stops it too. Run one copy.
