@@ -6,7 +6,29 @@ Application that reads DAVIS frames and events from jAER and runs FMPose3D. It s
 - **FMPose3D** is the model library. Graft code stays there.
 - **This repo** is the DAVIS loop: read frames and events, run pose, ask for the next snapshot.
 
-The Python environment is local to each machine and is not in this folder. Create it at `~/.venvs/fmpose3d-davis` (Python 3.12, uv) and install this app’s two libraries there, both editable: `FMPose3D` and `jaer/pyjaer`. `jaer/.venv` stays the pyjaer-only environment. Do not create a `.venv` in this folder; Dropbox would sync it.
+The Python environment is local to each machine and is not in this folder. `uv sync` installs this project’s dependencies, including the editable checkouts of `FMPose3D` and `jaer/pyjaer`. `jaer/.venv` stays the pyjaer-only environment. Do not create a `.venv` in this folder; Dropbox would sync it. Point uv at the local env:
+
+```bash
+export UV_PROJECT_ENVIRONMENT="$HOME/.venvs/fmpose3d-davis"
+```
+
+```powershell
+$env:UV_PROJECT_ENVIRONMENT = "$env:USERPROFILE\.venvs\fmpose3d-davis"
+```
+
+Then sync one CUDA extra. This PC (RTX 2080 SUPER):
+
+```powershell
+uv sync --extra cu128
+```
+
+The lab GTX 980 Ti:
+
+```bash
+uv sync --extra cu126
+```
+
+A sync with neither extra takes torch from PyPI, which is CPU-only on Windows.
 
 Playback check, with jAER started from the jAER tree (`scripts/run-jaer.sh`):
 

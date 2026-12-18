@@ -1,0 +1,53 @@
+[project]
+name = "fmpose3d-davis"
+version = "0.1.0"
+description = "DAVIS frames and events into FMPose3D"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "fmpose3d[viz]",
+    "pyjaer",
+]
+
+# Pick one extra at sync time. The two CUDA builds cannot be installed together.
+# A sync with neither extra resolves torch from PyPI, which is CPU-only on Windows.
+[project.optional-dependencies]
+cu126 = [
+    "torch>=2.4.1,<2.11",
+    "torchvision>=0.19.1,<0.26",
+]
+cu128 = [
+    "torch>=2.4.1,<2.11",
+    "torchvision>=0.19.1,<0.26",
+]
+
+[tool.uv]
+package = false
+conflicts = [
+    [
+        { extra = "cu126" },
+        { extra = "cu128" },
+    ],
+]
+
+[tool.uv.sources]
+fmpose3d = { path = "../FMPose3D", editable = true }
+pyjaer = { path = "../jaer/pyjaer", editable = true }
+torch = [
+    { index = "pytorch-cu126", extra = "cu126" },
+    { index = "pytorch-cu128", extra = "cu128" },
+]
+torchvision = [
+    { index = "pytorch-cu126", extra = "cu126" },
+    { index = "pytorch-cu128", extra = "cu128" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
