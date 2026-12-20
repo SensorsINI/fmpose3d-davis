@@ -9,12 +9,15 @@ pose. A second window draws the latest pose in 3D from ``poses_3d_world``.
 The frame stays at the camera size. YOLO letterboxes it to 416x416. HRNet
 warps the person box to 288x384. The grayscale plane is copied to three
 channels because both networks expect color. The event-count frame has to be
-that same camera size.
+that same camera size. ``--lift-event-background`` maps empty event pixels
+from black to gray 0.5, so the person outline stays brighter than the
+background. The default leaves the published event frame unchanged.
 
 From fmpose3d-davis, with ~/.venvs/fmpose3d-davis active:
 
     python scripts/jaer_fmpose_frames.py
     python scripts/jaer_fmpose_frames.py --skip-gray-frames 3
+    python scripts/jaer_fmpose_frames.py --lift-event-background
     python scripts/jaer_fmpose_frames.py "/path/to/recording.aedat4"
 
 ``--skip-gray-frames`` is how many gray frames to drop after each gray frame
@@ -142,6 +145,11 @@ def _gray_to_bgr(image: np.ndarray) -> np.ndarray:
     """Upright BGR at the camera size. jAER stores y=0 on the bottom row."""
     upright = np.flipud(image)
     return cv2.cvtColor(upright, cv2.COLOR_GRAY2BGR)
+
+
+def _lift_event_background(image: np.ndarray) -> np.ndarray:
+    """Map event counts into the upper half, with empty pixels at gray 0.5."""
+    return (image.astype(np.uint16) // 2 + 128).astype(np.uint8)
 
 
 def _draw(bgr: np.ndarray, keypoints: np.ndarray, scores: np.ndarray) -> np.ndarray:
@@ -550,6 +558,11 @@ def main() -> None:
         help="Gray frames to skip after each processed gray frame. 0 processes every gray frame.",
     )
     parser.add_argument(
+        "--lift-event-background",
+        action="store_true",
+        help="Lift empty event pixels from black to gray 0.5 before pose. Default leaves the event frame unchanged.",
+    )
+    parser.add_argument(
         "--min-free-mb",
         type=float,
         default=512,
@@ -661,7 +674,10 @@ def main() -> None:
                         f"and the gray frame is {camera_shape[1]}x{camera_shape[0]}. "
                         "Set the DNN output image to the full chip size."
                     )
-                bgr = _gray_to_bgr(events.image)
+                event_image_u8 = events.image
+                if args.lift_event_background:
+                    event_image_u8 = _lift_event_background(event_image_u8)
+                bgr = _gray_to_bgr(event_image_u8)
                 box = event_track.box if event_track.box is not None else gray_box
                 if box is None:
                     frame = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
