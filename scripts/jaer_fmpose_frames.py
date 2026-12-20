@@ -23,15 +23,19 @@ From fmpose3d-davis, with ~/.venvs/fmpose3d-davis active:
 ``--skip-gray-frames`` is how many gray frames to drop after each gray frame
 that is processed. The default 0 processes every gray frame that arrives.
 Skipped gray frames are still read, so the next gray frame can arrive, and
-event frames between them are still processed. Each loop takes the earlier of
-the next gray frame and the next event frame.
+event frames between them are still processed. Each cycle copies every unread
+gray slot and every unread event-count slot out of the mmap, then runs pose on
+those frames in timestamp order. The cycle waits only after that producer
+backlog is empty.
 
 jAER has to be this tree (ant run / scripts/run-jaer.sh), so sharedmemory aps
 is in the process. The window runs for 60 seconds, and it stops early when free
 GPU memory is under 512 MB or when this process's allocation grows after the
 first frame. A temp file records the last Hugging Face check so a cached lifter
-is reused for a week. Each frame prints the GPU time of 2D pose and the 3D
-lift, and the mean is printed at the end. Ctrl-C closes the plot. jAER exits
+is reused for a week. During the run each processed gray frame starts a line
+``gray NN``, then the event inferences and skipped gray frames that follow it.
+Event counts include the mmap ``seq`` range.
+The GPU times are printed at the end. Ctrl-C closes the plot. jAER exits
 only when this script started it. Run one copy. This card also draws the jAER
 window.
 """
@@ -42,6 +46,7 @@ import argparse
 import sys
 import tempfile
 import time
+from collections import deque
 from pathlib import Path
 
 import cv2
@@ -441,10 +446,63 @@ class _CudaTimer:
         _cuda_ms.setdefault(self.name, []).append(self.ms)
 
 
-def _print_frame_time(kind: str, index: int, times: dict[str, float]) -> None:
-    total = sum(times.values())
-    parts = ", ".join(f"{name} {ms:.1f}" for name, ms in times.items())
-    print(f"{kind} {index} inference {total:.1f} ms ({parts})", flush=True)
+class _OrderLine:
+    """One console line per processed gray frame, then the events and skips after it."""
+
+    def __init__(self) -> None:
+        self._open = False
+        self._gray = ""
+        self._events = 0
+        self._event_seq0 = 0
+        self._event_seq1 = 0
+        self._skips = 0
+
+    def gray(self, index: int) -> None:
+        self.close()
+        self._gray = f"gray {index}"
+        self._events = 0
+        self._event_seq0 = 0
+        self._event_seq1 = 0
+        self._skips = 0
+        self._open = True
+        self._write()
+
+    def event(self, seq: int) -> None:
+        if not self._open:
+            self._gray = ""
+            self._open = True
+        self._events += 1
+        if self._event_seq0 == 0:
+            self._event_seq0 = seq
+        self._event_seq1 = seq
+        self._write()
+
+    def skip(self) -> None:
+        if not self._open:
+            self._gray = ""
+            self._open = True
+        self._skips += 1
+        self._write()
+
+    def close(self) -> None:
+        if self._open:
+            print(flush=True)
+            self._open = False
+
+    def _write(self) -> None:
+        parts: list[str] = []
+        if self._gray:
+            parts.append(self._gray)
+        if self._events:
+            if self._event_seq0 == self._event_seq1:
+                parts.append(f"event(x{self._events} seq {self._event_seq0})")
+            else:
+                parts.append(
+                    f"event(x{self._events} seq {self._event_seq0}-{self._event_seq1})"
+                )
+        if self._skips:
+            parts.append(f"skip(x{self._skips})")
+        print("\r" + ", ".join(parts), end="", flush=True)
 
 
 def _print_timing() -> None:
@@ -578,6 +636,7 @@ def main() -> None:
     gray_done = 0
     gray_skipped = 0
     event_done = 0
+    order = _OrderLine()
     try:
         jaer = _connect()
         if args.recording:
@@ -598,57 +657,75 @@ def main() -> None:
         event_track = _Track()
         gray_box: list[float] | None = None
         camera_shape: tuple[int, int] | None = None
-        pending_gray = None
-        pending_event = None
+        pending_grays: deque = deque()
+        pending_events: deque = deque()
         gray_seen = 0
+        last_event_seq = 0
         started = time.monotonic()
+
+        def _drain_producer() -> None:
+            """Copy every unread mmap slot into the local queues."""
+            nonlocal last_event_seq
+            while True:
+                try:
+                    pending_grays.append(jaer.aps_frame(timeout=0.0, first="oldest"))
+                except TimeoutError:
+                    break
+            while True:
+                try:
+                    event = jaer.event_frame(timeout=0.0, first="oldest")
+                except TimeoutError:
+                    break
+                if last_event_seq and event.seq > last_event_seq + 1:
+                    order.close()
+                    print(
+                        f"event seq gap {last_event_seq} -> {event.seq}",
+                        flush=True,
+                    )
+                last_event_seq = event.seq
+                pending_events.append(event)
+
         while True:
-            if args.seconds > 0 and time.monotonic() - started >= args.seconds:
-                print(f"stopped after {args.seconds:.0f} s", flush=True)
-                break
-            stats = _gpu_mb()
-            if stats is not None and baseline_alloc is not None:
-                free_mb, alloc_mb, _reserved_mb = stats
-                if free_mb < args.min_free_mb:
-                    print(
-                        f"stopped: {free_mb:.0f} MB free on the GPU, under {args.min_free_mb:.0f} MB",
-                        flush=True,
-                    )
+            # Copy the producer backlog out of the mmap before any GPU work.
+            # APS is double-buffered and event-count frames use a 32-slot ring.
+            _drain_producer()
+            if not pending_grays and not pending_events:
+                if args.seconds > 0 and time.monotonic() - started >= args.seconds:
+                    order.close()
+                    print(f"stopped after {args.seconds:.0f} s", flush=True)
                     break
-                if alloc_mb > baseline_alloc + 128:
-                    print(
-                        f"stopped: this process grew from {baseline_alloc:.0f} MB to {alloc_mb:.0f} MB on the GPU",
-                        flush=True,
-                    )
-                    break
-            # Hold a frame that was read and not yet processed. The mmap keeps
-            # only the newest slot, and a slot already returned is not read again.
-            if pending_gray is None:
-                try:
-                    pending_gray = jaer.aps_frame(timeout=0.0)
-                except TimeoutError:
-                    pass
-            if pending_event is None:
-                try:
-                    pending_event = jaer.event_frame(timeout=0.0)
-                except TimeoutError:
-                    pass
-            take_event = pending_event is not None and (
-                pending_gray is None
-                or pending_event.timestamp_end_us <= pending_gray.timestamp_us
-            )
-            if pending_gray is None and pending_event is None:
+                stats = _gpu_mb()
+                if stats is not None and baseline_alloc is not None:
+                    free_mb, alloc_mb, _reserved_mb = stats
+                    if free_mb < args.min_free_mb:
+                        order.close()
+                        print(
+                            f"stopped: {free_mb:.0f} MB free on the GPU, under {args.min_free_mb:.0f} MB",
+                            flush=True,
+                        )
+                        break
+                    if alloc_mb > baseline_alloc + 128:
+                        order.close()
+                        print(
+                            f"stopped: this process grew from {baseline_alloc:.0f} MB to {alloc_mb:.0f} MB on the GPU",
+                            flush=True,
+                        )
+                        break
                 # Paused or waiting: leave the plots alone and only service the mouse.
                 _pump_mouse(gray_fig, event_fig, skeleton.fig)
                 time.sleep(0.02)
                 continue
+            take_event = bool(pending_events) and (
+                not pending_grays
+                or pending_events[0].timestamp_end_us <= pending_grays[0].timestamp_us
+            )
             if not take_event:
-                gray = pending_gray
-                pending_gray = None
+                gray = pending_grays.popleft()
                 camera_shape = gray.image.shape
                 gray_seen += 1
                 if (gray_seen - 1) % (args.skip_gray_frames + 1) != 0:
                     gray_skipped += 1
+                    order.skip()
                     _pump_mouse(gray_fig, event_fig, skeleton.fig)
                     continue
                 bgr = _gray_to_bgr(gray.image)
@@ -663,10 +740,9 @@ def main() -> None:
                 _draw_figure(skeleton.fig)
                 frames += 1
                 gray_done += 1
-                _print_frame_time("gray", frames, times)
+                order.gray(frames)
             else:
-                events = pending_event
-                pending_event = None
+                events = pending_events.popleft()
                 if camera_shape is not None and events.image.shape != camera_shape:
                     raise SystemExit(
                         "Event-count frame is "
@@ -679,6 +755,9 @@ def main() -> None:
                     event_image_u8 = _lift_event_background(event_image_u8)
                 bgr = _gray_to_bgr(event_image_u8)
                 box = event_track.box if event_track.box is not None else gray_box
+                if box is None and gray_done:
+                    height, width = bgr.shape[:2]
+                    box = [0.0, 0.0, float(width - 1), float(height - 1)]
                 if box is None:
                     frame = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
                     joints = None
@@ -694,19 +773,15 @@ def main() -> None:
                 _draw_figure(event_fig)
                 frames += 1
                 event_done += 1
-                if times:
-                    _print_frame_time("event", frames, times)
+                order.event(events.seq)
             stats = _gpu_mb()
             if stats is not None and baseline_alloc is None and frames:
                 _free_mb, alloc_mb, _reserved_mb = stats
                 baseline_alloc = alloc_mb
-                print(
-                    f"GPU {alloc_mb:.0f} MB allocated, {_free_mb:.0f} MB free",
-                    flush=True,
-                )
     except KeyboardInterrupt:
         pass
     finally:
+        order.close()
         _print_timing()
         print(
             f"gray processed {gray_done}, gray skipped {gray_skipped}, event processed {event_done}",
