@@ -1,25 +1,36 @@
 #!/usr/bin/env python3
-"""Show DAVIS APS frames from jAER with an FMPose3D skeleton on each one.
+"""Show DAVIS gray frames and the event frames between them, with FMPose3D skeletons.
 
-A second window draws the same pose in 3D. It uses ``poses_3d_world``, the
-17 root-relative joints after the demo's camera-to-world rotation, so Z is up.
+YOLO runs on each gray frame. Event frames reuse that person box and do not
+run the detector. HRNet stays feedforward: the previous joints only move the
+crop. The 3D lift of each modality warm-starts from that modality's previous
+pose. A second window draws the latest pose in 3D from ``poses_3d_world``.
 
 The frame stays at the camera size. YOLO letterboxes it to 416x416. HRNet
-warps the detected person to 288x384. The grayscale plane is copied to three
-channels because both networks expect color.
+warps the person box to 288x384. The grayscale plane is copied to three
+channels because both networks expect color. The event-count frame has to be
+that same camera size.
 
 From fmpose3d-davis, with ~/.venvs/fmpose3d-davis active:
 
     python scripts/jaer_fmpose_frames.py
+    python scripts/jaer_fmpose_frames.py --skip-gray-frames 3
     python scripts/jaer_fmpose_frames.py "/path/to/recording.aedat4"
+
+``--skip-gray-frames`` is how many gray frames to drop after each gray frame
+that is processed. The default 0 processes every gray frame that arrives.
+Skipped gray frames are still read, so the next gray frame can arrive, and
+event frames between them are still processed. Each loop takes the earlier of
+the next gray frame and the next event frame.
 
 jAER has to be this tree (ant run / scripts/run-jaer.sh), so sharedmemory aps
 is in the process. The window runs for 60 seconds, and it stops early when free
 GPU memory is under 512 MB or when this process's allocation grows after the
 first frame. A temp file records the last Hugging Face check so a cached lifter
-is reused for a week. Each frame prints the GPU time of 2D detection and the
-3D lift, and the mean is printed at the end. Ctrl-C closes the plot. jAER exits only when this script started it.
-Run one copy. This card also draws the jAER window.
+is reused for a week. Each frame prints the GPU time of 2D pose and the 3D
+lift, and the mean is printed at the end. Ctrl-C closes the plot. jAER exits
+only when this script started it. Run one copy. This card also draws the jAER
+window.
 """
 
 from __future__ import annotations
@@ -34,13 +45,23 @@ import cv2
 import matplotlib.pyplot as plt
 import numpy as np
 import pyjaer
+from fmpose3d.common.camera import normalize_screen_coordinates
 from fmpose3d.common.config import FMPose3DConfig
-from fmpose3d.inference_api.fmpose3d import FMPose3DInference, ResultStatus
+from fmpose3d.inference_api.fmpose3d import (
+    FMPose3DInference,
+    Pose2DResult,
+    ResultStatus,
+    _DEFAULT_CAM_ROTATION,
+)
+from fmpose3d.lib.preprocess import h36m_coco_format
 from fmpose3d.utils.weights import HF_REPO_ID
 
 # One Hub check per week when the lifter weights are already cached.
 _HF_CHECK_INTERVAL_S = 7 * 24 * 60 * 60
 _HF_STAMP = Path(tempfile.gettempdir()) / "fmpose3d-davis-hf-check"
+
+# Warm-start the lift at this flow time. The sampler still finishes at t = 1.
+_LIFT_T0 = 1.0 / 3.0
 
 # H36M limb pairs, same order as the FMPose3D demo.
 # True marks the left side, drawn blue. The right side is red.
@@ -86,8 +107,11 @@ def _load_lifter() -> FMPose3DInference:
     if _hf_stamp_fresh():
         cached = _cached_lifter(filename)
         if cached is not None:
-            return FMPose3DInference(model_cfg=cfg, model_weights_path=cached)
+            api = FMPose3DInference(model_cfg=cfg, model_weights_path=cached)
+            api.setup_runtime()
+            return api
     api = FMPose3DInference(model_cfg=cfg)
+    api.setup_runtime()
     _write_hf_stamp()
     return api
 
@@ -135,6 +159,165 @@ def _draw(bgr: np.ndarray, keypoints: np.ndarray, scores: np.ndarray) -> np.ndar
             continue
         cv2.circle(canvas, tuple(np.round(p).astype(int)), 2, (0, 80, 255), -1, cv2.LINE_AA)
     return canvas
+
+
+def _hrnet(api: FMPose3DInference):
+    """Loaded YOLO + HRNet wrapper. setup_runtime has already run."""
+    return api._estimator_2d._model
+
+
+def _detect_box(api: FMPose3DInference, bgr: np.ndarray) -> list[float] | None:
+    """Highest-scoring YOLO person box, or None. Gray frames only."""
+    from fmpose3d.lib.yolov3.human_detector import yolo_human_det
+
+    model = _hrnet(api)
+    bboxs, scores = yolo_human_det(
+        bgr, model._human_model, reso=model.det_dim, confidence=model.thred_score,
+    )
+    if bboxs is None or len(bboxs) == 0:
+        return None
+    best = int(np.argmax(np.asarray(scores).reshape(-1)))
+    return [float(v) for v in bboxs[best][:4]]
+
+
+def _box_from_pose(pose_2d: Pose2DResult, width: int, height: int) -> list[float] | None:
+    """Axis-aligned box around confident joints, padded so HRNet still sees the body."""
+    pts = pose_2d.keypoints[0, 0]
+    conf = pose_2d.scores[0, 0]
+    keep = conf >= 0.05
+    if int(np.count_nonzero(keep)) < 4:
+        return None
+    xs = pts[keep, 0]
+    ys = pts[keep, 1]
+    x1, x2 = float(xs.min()), float(xs.max())
+    y1, y2 = float(ys.min()), float(ys.max())
+    pad_x = max(8.0, 0.15 * (x2 - x1))
+    pad_y = max(8.0, 0.15 * (y2 - y1))
+    x1 = max(0.0, x1 - pad_x)
+    y1 = max(0.0, y1 - pad_y)
+    x2 = min(float(width - 1), x2 + pad_x)
+    y2 = min(float(height - 1), y2 + pad_y)
+    if x2 - x1 < 8 or y2 - y1 < 8:
+        return None
+    return [x1, y1, x2, y2]
+
+
+def _empty_pose(height: int, width: int) -> Pose2DResult:
+    return Pose2DResult(
+        keypoints=np.zeros((1, 1, 17, 2), dtype=np.float32),
+        scores=np.zeros((1, 1, 17), dtype=np.float32),
+        image_size=(height, width),
+        valid_frames_mask=np.array([False]),
+    )
+
+
+def _pose_in_box(api: FMPose3DInference, bgr: np.ndarray, box: list[float] | None) -> Pose2DResult:
+    """HRNet on one person box. No detector. Returns H36M joints."""
+    import torch
+    from fmpose3d.lib.hrnet.lib.utils.inference import get_final_preds
+    from fmpose3d.lib.hrnet.lib.utils.utilitys import PreProcess
+
+    height, width = bgr.shape[:2]
+    if box is None:
+        return _empty_pose(height, width)
+    model = _hrnet(api)
+    track_bboxs = [[round(v, 2) for v in box]]
+    with torch.no_grad():
+        inputs, _origin, center, scale = PreProcess(bgr, track_bboxs, model._hrnet_cfg, 1)
+        inputs = inputs[:, [2, 1, 0]]
+        device = next(model._pose_model.parameters()).device
+        output = model._pose_model(inputs.to(device))
+        preds, maxvals = get_final_preds(
+            model._hrnet_cfg,
+            output.clone().cpu().numpy(),
+            np.asarray(center),
+            np.asarray(scale),
+        )
+    coco = np.zeros((1, 1, 17, 2), dtype=np.float32)
+    coco_scores = np.zeros((1, 1, 17), dtype=np.float32)
+    coco[0, 0] = preds[0]
+    coco_scores[0, 0] = maxvals[0].squeeze()
+    keypoints, scores, _valid = h36m_coco_format(coco, coco_scores)
+    if keypoints.size == 0:
+        return _empty_pose(height, width)
+    mask = api._estimator_2d._compute_valid_frames_mask(keypoints, scores)
+    return Pose2DResult(
+        keypoints=keypoints,
+        scores=scores,
+        image_size=(height, width),
+        valid_frames_mask=mask,
+    )
+
+
+def _usable(pose_2d: Pose2DResult) -> bool:
+    status, _message = pose_2d.get_status_info()
+    return status not in {ResultStatus.EMPTY, ResultStatus.INVALID}
+
+
+def _euler_from(api: FMPose3DInference, cond, y, steps: int, t0: float):
+    """Euler steps from ``t0`` to 1. ``t0`` is 0 for a cold start."""
+    import torch
+
+    dt = 1.0 / steps
+    start = int(round(t0 * steps))
+    model = api._model_3d
+    for step in range(start, steps):
+        t_s = torch.full(
+            (cond.size(0), 1, 1, 1), step * dt, device=cond.device, dtype=cond.dtype,
+        )
+        y = y + dt * model(cond, y, t_s)
+    return y
+
+
+def _lift(
+    api: FMPose3DInference,
+    pose_2d: Pose2DResult,
+    prev_pose: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Lift one frame. Returns camera pose ``(17, 3)`` and world pose ``(17, 3)``.
+
+    With no previous pose, this is the stock sampler from Gaussian noise.
+    With a previous pose, the ODE starts at ``_LIFT_T0`` from a mix of noise
+    and that pose, then takes the remaining steps.
+    """
+    import torch
+
+    height, width = pose_2d.image_size
+    normed = normalize_screen_coordinates(pose_2d.keypoints[0], w=width, h=height)
+    steps = api.inference_cfg.sample_steps
+    t0 = 0.0 if prev_pose is None else _LIFT_T0
+    device = api.device
+    joints_left = api._joints_left
+    joints_right = api._joints_right
+
+    def _start(pose: np.ndarray | None, flip: bool):
+        noise = torch.randn(1, 1, 17, 3, device=device)
+        if pose is None or t0 <= 0:
+            return noise
+        carried = torch.from_numpy(np.asarray(pose, dtype=np.float32)).to(device).view(1, 1, 17, 3)
+        if flip:
+            carried = carried.clone()
+            carried[:, :, :, 0] *= -1
+            carried[:, :, joints_left + joints_right, :] = carried[:, :, joints_right + joints_left, :]
+        return (1.0 - t0) * noise + t0 * carried
+
+    if api.inference_cfg.test_augmentation:
+        flipped = np.array(normed, copy=True)
+        flipped[:, :, 0] *= -1
+        flipped[:, joints_left + joints_right] = flipped[:, joints_right + joints_left]
+        cond = torch.from_numpy(normed.astype("float32")).to(device).unsqueeze(0)
+        cond_flip = torch.from_numpy(flipped.astype("float32")).to(device).unsqueeze(0)
+        out = _euler_from(api, cond, _start(prev_pose, False), steps, t0)
+        out_flip = _euler_from(api, cond_flip, _start(prev_pose, True), steps, t0)
+        out_flip[:, :, :, 0] *= -1
+        out_flip[:, :, joints_left + joints_right, :] = out_flip[:, :, joints_right + joints_left, :]
+        raw = ((out + out_flip) / 2)[:, api._pad].unsqueeze(1)
+    else:
+        cond = torch.from_numpy(normed.astype("float32")).to(device).unsqueeze(0)
+        raw = _euler_from(api, cond, _start(prev_pose, False), steps, t0)[:, api._pad].unsqueeze(1)
+
+    pose_3d, pose_world = api._postprocessor(raw, camera_rotation=_DEFAULT_CAM_ROTATION)
+    return pose_3d, pose_world
 
 
 def _gpu_mb() -> tuple[float, float, float] | None:
@@ -250,10 +433,10 @@ class _CudaTimer:
         _cuda_ms.setdefault(self.name, []).append(self.ms)
 
 
-def _print_frame_time(index: int, times: dict[str, float]) -> None:
+def _print_frame_time(kind: str, index: int, times: dict[str, float]) -> None:
     total = sum(times.values())
     parts = ", ".join(f"{name} {ms:.1f}" for name, ms in times.items())
-    print(f"frame {index} inference {total:.1f} ms ({parts})", flush=True)
+    print(f"{kind} {index} inference {total:.1f} ms ({parts})", flush=True)
 
 
 def _print_timing() -> None:
@@ -271,32 +454,89 @@ def _print_timing() -> None:
 def _joints_3d(pose_3d: np.ndarray) -> np.ndarray | None:
     """First frame, or None when the lift did not return 17 finite joints."""
     joints = np.asarray(pose_3d)
-    if joints.ndim != 3 or joints.shape[1:] != (17, 3):
+    if joints.ndim == 3 and joints.shape[0] == 1:
+        joints = joints[0]
+    if joints.shape != (17, 3):
         return None
-    one = np.asarray(joints[0], dtype=np.float64)
+    one = np.asarray(joints, dtype=np.float64)
     if not np.isfinite(one).all():
         return None
     return one
 
 
-def _show_frame(
-    api: FMPose3DInference, jaer: pyjaer.JaerRemote
-) -> tuple[np.ndarray, np.ndarray | None, dict[str, float]]:
-    """RGB camera image, joints when a person is found, and GPU milliseconds per stage."""
-    bgr = _gray_to_bgr(jaer.aps_frame(timeout=0.05).image)
+class _Track:
+    """Last box and last camera-frame pose for one modality."""
+
+    def __init__(self) -> None:
+        self.box: list[float] | None = None
+        self.pose_3d: np.ndarray | None = None
+
+
+def _infer(
+    api: FMPose3DInference,
+    bgr: np.ndarray,
+    box: list[float] | None,
+    track: _Track,
+    *,
+    detect: bool,
+) -> tuple[np.ndarray, np.ndarray | None, dict[str, float], list[float] | None]:
+    """RGB image, world joints, GPU times, and the box used for this frame."""
     times: dict[str, float] = {}
+    height, width = bgr.shape[:2]
     with _CudaTimer("prepare_2d") as timed:
-        pose_2d = api.prepare_2d(bgr)
+        if detect:
+            found = _detect_box(api, bgr)
+            if found is None:
+                found = track.box
+            box = found
+        pose_2d = _pose_in_box(api, bgr, box)
     times["prepare_2d"] = timed.ms
-    status, _message = pose_2d.get_status_info()
     joints = None
-    if status not in {ResultStatus.EMPTY, ResultStatus.INVALID}:
+    if _usable(pose_2d):
         with _CudaTimer("pose_3d") as timed:
-            pose_3d = api.pose_3d(pose_2d)
+            pose_cam, pose_world = _lift(api, pose_2d, track.pose_3d)
         times["pose_3d"] = timed.ms
-        joints = _joints_3d(pose_3d.poses_3d_world)
+        joints = _joints_3d(pose_world)
+        if joints is not None:
+            track.pose_3d = np.asarray(pose_cam, dtype=np.float32)
+        drawn = _box_from_pose(pose_2d, width, height)
+        if drawn is not None:
+            track.box = drawn
+        elif box is not None:
+            track.box = box
         bgr = _draw(bgr, pose_2d.keypoints, pose_2d.scores)
-    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), joints, times
+    elif box is not None:
+        track.box = box
+    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), joints, times, box
+
+
+def _pump_mouse(*figures) -> None:
+    """Process mouse and window events. Does not redraw or raise a window."""
+    for fig in figures:
+        if fig is not None and plt.fignum_exists(fig.number):
+            fig.canvas.flush_events()
+
+
+def _draw_figure(fig) -> None:
+    """Paint one figure that just received new data.
+
+    ``draw`` renders and blits on this thread, so the window shows the frame
+    that was just processed. The idle path still uses ``flush_events`` alone.
+    """
+    if fig is None or not plt.fignum_exists(fig.number):
+        return
+    fig.canvas.draw()
+    fig.canvas.flush_events()
+
+
+def _show(ax, image_artist, frame: np.ndarray, title: str):
+    if image_artist is None:
+        image_artist = ax.imshow(frame)
+        ax.set_axis_off()
+        ax.set_title(title)
+    else:
+        image_artist.set_data(frame)
+    return image_artist
 
 
 def main() -> None:
@@ -304,16 +544,27 @@ def main() -> None:
     parser.add_argument("recording", nargs="?", help="AEDAT-4 to open and play. Omit if jAER is already playing.")
     parser.add_argument("--seconds", type=float, default=60, help="Stop after this many seconds. 0 runs until Ctrl-C.")
     parser.add_argument(
+        "--skip-gray-frames",
+        type=int,
+        default=0,
+        help="Gray frames to skip after each processed gray frame. 0 processes every gray frame.",
+    )
+    parser.add_argument(
         "--min-free-mb",
         type=float,
         default=512,
         help="Stop before the next frame when the GPU has less than this much free.",
     )
     args = parser.parse_args()
+    if args.skip_gray_frames < 0:
+        raise SystemExit("--skip-gray-frames must be 0 or more.")
 
     jaer = None
     baseline_alloc: float | None = None
     frames = 0
+    gray_done = 0
+    gray_skipped = 0
+    event_done = 0
     try:
         jaer = _connect()
         if args.recording:
@@ -323,9 +574,20 @@ def main() -> None:
         chip = _wait_for_davis()
         api = _load_lifter()
         plt.ion()
-        plt.figure("DAVIS")
-        image = None
+        gray_fig = plt.figure("DAVIS")
+        gray_ax = gray_fig.add_subplot(111)
+        event_fig = plt.figure("DAVIS events")
+        event_ax = event_fig.add_subplot(111)
+        gray_image = None
+        event_image = None
         skeleton = _Skeleton3D()
+        gray_track = _Track()
+        event_track = _Track()
+        gray_box: list[float] | None = None
+        camera_shape: tuple[int, int] | None = None
+        pending_gray = None
+        pending_event = None
+        gray_seen = 0
         started = time.monotonic()
         while True:
             if args.seconds > 0 and time.monotonic() - started >= args.seconds:
@@ -346,35 +608,94 @@ def main() -> None:
                         flush=True,
                     )
                     break
-            try:
-                frame, joints, times = _show_frame(api, jaer)
-            except TimeoutError:
-                plt.pause(0.05)
+            # Hold a frame that was read and not yet processed. The mmap keeps
+            # only the newest slot, and a slot already returned is not read again.
+            if pending_gray is None:
+                try:
+                    pending_gray = jaer.aps_frame(timeout=0.0)
+                except TimeoutError:
+                    pass
+            if pending_event is None:
+                try:
+                    pending_event = jaer.event_frame(timeout=0.0)
+                except TimeoutError:
+                    pass
+            take_event = pending_event is not None and (
+                pending_gray is None
+                or pending_event.timestamp_end_us <= pending_gray.timestamp_us
+            )
+            if pending_gray is None and pending_event is None:
+                # Paused or waiting: leave the plots alone and only service the mouse.
+                _pump_mouse(gray_fig, event_fig, skeleton.fig)
+                time.sleep(0.02)
                 continue
-            plt.figure("DAVIS")
-            if image is None:
-                image = plt.imshow(frame)
-                plt.axis("off")
-                plt.title(chip)
+            if not take_event:
+                gray = pending_gray
+                pending_gray = None
+                camera_shape = gray.image.shape
+                gray_seen += 1
+                if (gray_seen - 1) % (args.skip_gray_frames + 1) != 0:
+                    gray_skipped += 1
+                    _pump_mouse(gray_fig, event_fig, skeleton.fig)
+                    continue
+                bgr = _gray_to_bgr(gray.image)
+                frame, joints, times, gray_box = _infer(
+                    api, bgr, gray_track.box, gray_track, detect=True,
+                )
+                if gray_box is not None:
+                    event_track.box = list(gray_box)
+                gray_image = _show(gray_ax, gray_image, frame, chip)
+                skeleton.update(joints)
+                _draw_figure(gray_fig)
+                _draw_figure(skeleton.fig)
+                frames += 1
+                gray_done += 1
+                _print_frame_time("gray", frames, times)
             else:
-                image.set_data(frame)
-            skeleton.update(joints)
-            plt.pause(0.001)
-            frames += 1
-            _print_frame_time(frames, times)
-            stats = _gpu_mb()
-            if stats is not None:
-                free_mb, alloc_mb, _reserved_mb = stats
-                if baseline_alloc is None:
-                    baseline_alloc = alloc_mb
-                    print(
-                        f"GPU {alloc_mb:.0f} MB allocated, {free_mb:.0f} MB free",
-                        flush=True,
+                events = pending_event
+                pending_event = None
+                if camera_shape is not None and events.image.shape != camera_shape:
+                    raise SystemExit(
+                        "Event-count frame is "
+                        f"{events.image.shape[1]}x{events.image.shape[0]}, "
+                        f"and the gray frame is {camera_shape[1]}x{camera_shape[0]}. "
+                        "Set the DNN output image to the full chip size."
                     )
+                bgr = _gray_to_bgr(events.image)
+                box = event_track.box if event_track.box is not None else gray_box
+                if box is None:
+                    frame = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                    joints = None
+                    times = {}
+                else:
+                    frame, joints, times, _used = _infer(
+                        api, bgr, box, event_track, detect=False,
+                    )
+                event_image = _show(event_ax, event_image, frame, "event counts")
+                if joints is not None:
+                    skeleton.update(joints)
+                    _draw_figure(skeleton.fig)
+                _draw_figure(event_fig)
+                frames += 1
+                event_done += 1
+                if times:
+                    _print_frame_time("event", frames, times)
+            stats = _gpu_mb()
+            if stats is not None and baseline_alloc is None and frames:
+                _free_mb, alloc_mb, _reserved_mb = stats
+                baseline_alloc = alloc_mb
+                print(
+                    f"GPU {alloc_mb:.0f} MB allocated, {_free_mb:.0f} MB free",
+                    flush=True,
+                )
     except KeyboardInterrupt:
         pass
     finally:
         _print_timing()
+        print(
+            f"gray processed {gray_done}, gray skipped {gray_skipped}, event processed {event_done}",
+            flush=True,
+        )
         _print_gpu_end(baseline_alloc, frames)
         plt.close("all")
         _release_gpu()
